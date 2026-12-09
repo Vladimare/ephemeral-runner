@@ -68,10 +68,12 @@ def check_private_root(path, *, uid=0, root=Path('/')):
     try:
         for index in range(len(parts)):
             parent = os.fstat(directory)
-            # The runtime trust boundary is the owning uid; allow the common same-user
-            # umask 0002 layout while keeping world-writable paths fail-closed.
-            if parent.st_uid != uid or parent.st_mode & 0o002:
-                raise RuntimeError('Config/auth parents must be owned by the trusted uid and not world writable')
+            if parent.st_uid != uid:
+                raise RuntimeError(f'Config/auth parent {Path(path).ancestors[index + 1]} is not owned by the trusted uid {uid}')
+            if uid == 0 and parent.st_mode & 0o020:
+                raise RuntimeError('Config/auth parent directories must be root-owned and not group writable')
+            if parent.st_mode & 0o002:
+                raise RuntimeError('Config/auth parent directories must not be world writable')
             final = index == len(parts) - 1
             flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_NONBLOCK if final else os.O_DIRECTORY)
             child = os.open(parts[index], flags, dir_fd=directory)

@@ -318,12 +318,16 @@ class Installer:
                 self.checkpoint('reload')
                 journal.unlink()
                 self.sync(journal.parent)
-            except Exception:
-                # If rollback itself fails, retain the journal for explicit recovery.
+            except Exception as exc:
+                # Preserve the original install failure but surface a clear
+                # rollback/recovery action when teardown also fails.
                 try:
                     self.rollback(instance, journal)
-                except Exception:
-                    pass
+                except Exception as rollback_error:
+                    raise RuntimeError(
+                        f'Install failed: {exc}; rollback failed; journal retained at {journal}; '
+                        f'run recover --instance {instance}'
+                    ) from rollback_error
                 raise
             finally:
                 if stage_home is not None and stage_home.exists():
