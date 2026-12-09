@@ -69,7 +69,7 @@ def check_private_root(path, *, uid=0, root=Path('/')):
         for index in range(len(parts)):
             parent = os.fstat(directory)
             if parent.st_uid != uid:
-                raise RuntimeError(f'Config/auth parent {Path(path).ancestors[index + 1]} is not owned by the trusted uid {uid}')
+                raise RuntimeError(f'Config/auth parent {Path(root, *parts[:index + 1])} is not owned by the trusted uid {uid}')
             if uid == 0 and parent.st_mode & 0o020:
                 raise RuntimeError('Config/auth parent directories must be root-owned and not group writable')
             if parent.st_mode & 0o002:
