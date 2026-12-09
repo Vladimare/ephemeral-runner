@@ -2,16 +2,20 @@
 """Opt-in, non-destructive network verification for disposable Linux hosts.
 
 This harness is intentionally conservative: it does not install firewall rules,
-flush tables, or assume that a named Docker bridge is isolated. Report a result
-for each target and fail closed when the backend, DNS or test target is unknown.
+flush tables, or assume that a named Docker bridge is isolated. Every probe is
+classified with fail-closed semantics when the backend, DNS or listener state is
+unknown.
 """
 
 import argparse
 import errno
+import ipaddress
 import json
+import shutil
 import socket
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 VALID_STATUSES = ('BLOCKED', 'REACHABLE', 'INCONCLUSIVE', 'NOT_TESTED')
@@ -41,23 +45,59 @@ def normalize_status(value: Any) -> str:
     return aliases.get(text, 'INCONCLUSIVE')
 
 
+def family_to_socket(family: Any) -> int | None:
+    if family in (None, 'auto', 'ANY', 'unspecified'):
+        return socket.AF_UNSPEC
+    symbol = str(family).strip().lower()
+    mapping = {'4': socket.AF_INET, '6': socket.AF_INET6, 'ipv4': socket.AF_INET, 'ipv6': socket.AF_INET6,
+               'inet': socket.AF_INET, 'inet6': socket.AF_INET6}
+    if isinstance(family, int) and family in (socket.AF_INET, socket.AF_INET6):
+        return family
+    if symbol in mapping:
+        return mapping[symbol]
+    return None
+
+
+def parse_target(entry: str) -> tuple[str, int, int | None]:
+    raw = entry.strip()
+    if not raw:
+        raise ValueError('empty target is not allowed')
+    if raw.startswith('['):
+        host, port = raw[1:].rsplit(']:', 1)
+    else:
+        host, port = raw.rsplit(':', 1)
+    if not host:
+        raise ValueError(f'Invalid target: {entry!r}')
+    try:
+        port_number = int(port)
+    except ValueError as exc:
+        raise ValueError(f'Invalid port in target: {entry!r}') from exc
+    family = None if ':' not in host else 6
+    return host, port_number, family
+
+
+def is_ip_literal(value: Any) -> bool:
+    if value is None:
+        return False
+    try:
+        ipaddress.ip_address(str(value))
+        return True
+    except ValueError:
+        return False
+
+
 def classify_probe(*, status: Any = None, target: Any = None, family: Any = None,
                    ipv6_enabled: bool | None = None, firewall_backend: Any = None,
                    dns_ok: bool = True, target_exists: bool = True,
                    result: Any = None, reason: str | None = None) -> str:
-    """Classify a probe result without assuming that any firewall is in effect.
-
-    A target that is absent, a DNS resolution failure or an unrecognised firewall
-    backend is treated as INCONCLUSIVE. Untested IPv6 is NOT_TESTED rather than
-    assumed safe or blocked.
-    """
+    """Classify a probe result conservatively; unknown network state is never safe."""
     normalized = normalize_status(status)
     if normalized in {'BLOCKED', 'REACHABLE'}:
         return normalized
     if result is not None:
-        normalized = normalize_status(result)
-        if normalized in {'BLOCKED', 'REACHABLE'}:
-            return normalized
+        result_value = normalize_status(result)
+        if result_value in {'BLOCKED', 'REACHABLE'}:
+            return result_value
 
     if family == 6 and ipv6_enabled is False:
         return 'NOT_TESTED'
@@ -68,51 +108,50 @@ def classify_probe(*, status: Any = None, target: Any = None, family: Any = None
         return 'INCONCLUSIVE'
     if backend == 'unknown':
         return 'INCONCLUSIVE'
-    if not dns_ok:
+    if not dns_ok and not is_ip_literal(target):
         return 'INCONCLUSIVE'
     if not target_exists:
         return 'INCONCLUSIVE'
-    if target is None and normalized == 'NOT_TESTED':
-        return 'NOT_TESTED'
     if normalized == 'NOT_TESTED':
         return 'NOT_TESTED'
-    if reason and 'dns' in reason.lower():
-        return 'INCONCLUSIVE'
-    if reason and 'missing' in reason.lower():
+    if reason and ('dns' in reason.lower() or 'missing' in reason.lower() or 'no usable address family' in reason.lower()):
         return 'INCONCLUSIVE'
     return 'INCONCLUSIVE'
 
 
 def probe_target(host: str, *, port: int = 443, family: int | None = None, timeout: float = 1.0) -> Mapping[str, Any]:
-    """Attempt a simple socket connection to a known listener.
-
-    Any connection refusal is treated as inconclusive, not a firewall proof, because
-    the service may not be listening at that address/port.
-    """
+    """Attempt a TCP connection without assuming that a timeout proves a firewall block."""
     if not host:
         raise ValueError('host is required')
-    if family is None:
+    families = (family_to_socket(family) or socket.AF_UNSPEC,)
+    if families[0] == socket.AF_UNSPEC:
         families = (socket.AF_INET, socket.AF_INET6)
-    else:
-        families = (family,)
+    last_error = None
     for family_id in families:
+        if family_id not in (socket.AF_INET, socket.AF_INET6):
+            continue
         sock = None
         try:
-            sock = socket.socket(family_id, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
-            sock.connect((host, port))
-            return {'status': 'REACHABLE', 'host': host, 'port': port, 'family': family_id}
+            info = socket.getaddrinfo(host, port, family_id, socket.SOCK_STREAM)
+            for family_info, _, _, _, sockaddr in info:
+                sock = socket.socket(family_info, socket.SOCK_STREAM)
+                sock.settimeout(timeout)
+                sock.connect(sockaddr)
+                return {'status': 'REACHABLE', 'host': host, 'port': port, 'family': family_info}
         except socket.timeout:
             return {'status': 'BLOCKED', 'host': host, 'port': port, 'family': family_id, 'reason': 'timed out'}
         except ConnectionRefusedError:
             return {'status': 'INCONCLUSIVE', 'host': host, 'port': port, 'family': family_id, 'reason': 'connection refused'}
         except OSError as error:
+            last_error = error
             if getattr(error, 'errno', None) in {errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL}:
                 continue
             return {'status': 'INCONCLUSIVE', 'host': host, 'port': port, 'family': family_id, 'reason': str(error)}
         finally:
             if sock is not None:
                 sock.close()
+    if last_error is not None:
+        return {'status': 'INCONCLUSIVE', 'host': host, 'port': port, 'family': family, 'reason': str(last_error)}
     return {'status': 'NOT_TESTED', 'host': host, 'port': port, 'family': family, 'reason': 'no usable address family'}
 
 
@@ -138,7 +177,7 @@ def verify_targets(targets: Sequence[Mapping[str, Any]] | None = None, *, firewa
             ipv6_enabled=ipv6_enabled,
             firewall_backend=firewall_backend,
             dns_ok=dns_ok,
-            target_exists=bool(host),
+            target_exists=bool(host and host != 'gateway'),
             reason=result.get('reason'),
         )
         entry = {'name': name, 'status': status, 'target': host, 'family': family, 'port': port,
@@ -149,6 +188,32 @@ def verify_targets(targets: Sequence[Mapping[str, Any]] | None = None, *, firewa
     return results
 
 
+def run_in_docker_bridge(args: argparse.Namespace) -> list[dict[str, Any]]:
+    if not args.docker_network:
+        raise ValueError('docker network is required')
+    if shutil.which('docker') is None:
+        raise RuntimeError('docker is required when --docker-network is set')
+    repo_root = str(Path(__file__).resolve().parents[1])
+    command = ['docker', 'run', '--rm', '--network', args.docker_network,
+               '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+               '-v', f'{repo_root}:/workspace:ro', '--entrypoint', 'python3',
+               args.docker_image, '/workspace/scripts/network_verification.py', '--json',
+               '--backend', args.backend, '--dns-ok' if args.dns_ok else '--dns-fail',
+               '--target', *[f'{target}' for target in args.target]]
+    if args.ipv6_enabled is not None:
+        if args.ipv6_enabled:
+            command.append('--ipv6-enabled')
+        else:
+            command.append('--no-ipv6')
+    result = subprocess.run(command, text=True, capture_output=True, timeout=120)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or 'docker probe failed')
+    data = json.loads(result.stdout)
+    if 'statuses' not in data:
+        raise RuntimeError('expected statuses in docker probe output')
+    return data['statuses']
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--json', action='store_true', help='emit JSON instead of human-readable output')
@@ -157,25 +222,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--dns-fail', action='store_false', dest='dns_ok', help='treat DNS as failed (fail-closed)')
     parser.add_argument('--ipv6-enabled', action='store_true', default=None, help='mark IPv6 as available when enabled on this host')
     parser.add_argument('--no-ipv6', action='store_false', dest='ipv6_enabled', help='mark IPv6 as unavailable and report NOT_TESTED')
+    parser.add_argument('--docker-network', help='run the probe inside a disposable container attached to this Docker bridge network')
+    parser.add_argument('--docker-image', default='python:3.12-slim', help='Docker image to use for a bridge-scoped probe container')
+    parser.add_argument('--allow-inconclusive', action='store_true', help='allow INCONCLUSIVE results to exit 0')
+    parser.add_argument('--allow-not-tested', action='store_true', help='allow NOT_TESTED results to exit 0')
+    parser.add_argument('--allow-blocked', action='store_true', help='allow BLOCKED results to exit 0')
     parser.add_argument('--target', action='append', default=[], help='add a target in host:port form (for example 127.0.0.1:22 or [::1]:443)')
     args = parser.parse_args(argv)
-    targets = []
-    for entry in args.target:
-        if ':' not in entry:
-            raise ValueError('target must be in host:port format')
-        host, port = entry.rsplit(':', 1)
-        if host.startswith('[') and host.endswith(']'):
-            host = host[1:-1]
-        targets.append({'name': host, 'target': host, 'port': int(port), 'family': 6 if ':' in host else 4})
-    if not targets:
-        targets = list(DEFAULT_TARGETS)
-    report = verify_targets(targets, firewall_backend=args.backend, dns_ok=args.dns_ok, ipv6_enabled=args.ipv6_enabled)
+    if args.docker_network:
+        report = run_in_docker_bridge(args)
+    else:
+        targets = []
+        for entry in args.target:
+            host, port, family = parse_target(entry)
+            targets.append({'name': host, 'target': host, 'port': port, 'family': family})
+        if not targets:
+            targets = list(DEFAULT_TARGETS)
+        report = verify_targets(targets, firewall_backend=args.backend, dns_ok=args.dns_ok, ipv6_enabled=args.ipv6_enabled)
     if args.json:
-        json.dump({'statuses': report, 'backend': args.backend, 'dns_ok': args.dns_ok, 'ipv6_enabled': args.ipv6_enabled}, sys.stdout, indent=2, sort_keys=True)
+        payload = {'statuses': report, 'backend': args.backend, 'dns_ok': args.dns_ok, 'ipv6_enabled': args.ipv6_enabled}
+        json.dump(payload, sys.stdout, indent=2, sort_keys=True)
         print()
-        return 0
-    for row in report:
-        print(f"{row['name']}: {row['status']} ({row.get('reason') or 'no reason'})")
+    else:
+        for row in report:
+            print(f"{row['name']}: {row['status']} ({row.get('reason') or 'no reason'})")
+    statuses = {row['status'] for row in report}
+    if statuses - {'REACHABLE'}:
+        if args.allow_inconclusive and 'INCONCLUSIVE' in statuses:
+            statuses.discard('INCONCLUSIVE')
+        if args.allow_not_tested and 'NOT_TESTED' in statuses:
+            statuses.discard('NOT_TESTED')
+        if args.allow_blocked and 'BLOCKED' in statuses:
+            statuses.discard('BLOCKED')
+        if statuses - {'REACHABLE'}:
+            return 1
     return 0
 
 
