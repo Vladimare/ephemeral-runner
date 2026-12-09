@@ -23,15 +23,16 @@ This repository does not claim that a Docker bridge is an isolation boundary. Th
 Use the opt-in harness only on a disposable Linux host that is already being used for runners, and never on an active production host without explicit permission. It does not install or flush firewall rules, and it does not assume Docker's backend is `nftables` or `iptables`.
 
 ```bash
-# Example: probe a locally controlled listener on the same runner network.
-# Replace the addresses with a host-owned listener or a disposable test network.
+# Example: run the probe from a disposable container attached to the same runner bridge.
+# Replace the target addresses with operator-controlled listeners on the host/LAN or sibling network.
 sudo python3 scripts/network_verification.py --json \
+  --docker-network er-ci \
+  --docker-image python:3.12-slim \
   --backend unknown \
   --ipv6-enabled \
   --target 10.0.0.5:22 \
   --target 192.168.0.10:443 \
-  --target [fc00::5]:443 \
-  --target 127.0.0.1:22
+  --target [fc00::5]:443
 ```
 
 The harness classifies each probe result as `BLOCKED`, `REACHABLE`, `INCONCLUSIVE`, or `NOT_TESTED` and fails closed for unknown firewall backends, DNS failures, missing targets, and IPv6 when it is not enabled or not tested. `CONNECTION REFUSED` and `missing target` are not treated as proof of a firewall; they only mean the test endpoint was not reachable or was not present. Operators should test only known listeners they control, not arbitrary third-party hosts.
