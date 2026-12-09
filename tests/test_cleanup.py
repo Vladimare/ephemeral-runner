@@ -24,6 +24,13 @@ class CleanupTests(unittest.TestCase):
         r.update(kwargs)
         return r
 
+    def container(self, cid, *, name=None, image='runner:v1', instance='example'):
+        return {
+            'Id': cid,
+            'Name': '/' + (name or self.name),
+            'Config': {'Image': image, 'Labels': {mod.OWNERSHIP_LABEL: instance}},
+        }
+
     def test_omitted_ephemeral_is_owned(self):
         self.assertTrue(mod.owned(self.cfg, self.record()))
         self.assertFalse(mod.owned(self.cfg, self.record(ephemeral=False)))
@@ -81,6 +88,70 @@ class CleanupTests(unittest.TestCase):
                 mod.current(self.cfg, dry_run=False)
                 delete.assert_called_once()
                 self.assertFalse(filename.exists())
+
+    def test_force_rejects_stale_id_name_reuse_without_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'current-name'
+            state.write_text(self.name)
+            state_id = Path(tmp) / 'current-id'
+            state_id.write_text('a' * 64)
+            foreign = self.container('b' * 64)
+            expected = self.container('a' * 64)
+            mapping = {self.name: foreign, 'a' * 64: expected}
+            with patch.object(mod.Config, 'state', property(lambda _: state)), \
+                    patch.object(mod.Config, 'state_id', property(lambda _: state_id)), \
+                    patch.object(mod, 'check_private_root'), \
+                    patch.object(mod, 'runners', return_value=[]), \
+                    patch.object(mod, 'docker_exists', return_value=True), \
+                    patch.object(mod, 'inspect_container', side_effect=lambda ref: mapping.get(ref)), \
+                    patch.object(mod, 'stop_container') as stop:
+                with self.assertRaisesRegex(RuntimeError, 'ID mismatch'):
+                    mod.current(self.cfg, dry_run=False, force=True)
+                stop.assert_not_called()
+                self.assertTrue(state.exists())
+
+    def test_verify_forced_container_rejects_mismatched_image_or_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_id = Path(tmp) / 'current-id'
+            state_id.write_text('a' * 64)
+            with patch.object(mod.Config, 'state_id', property(lambda _: state_id)), \
+                    patch.object(mod, 'check_private_root'), \
+                    patch.object(mod, 'docker_exists', return_value=True):
+                cases = (
+                    self.container('a' * 64, image='runner:other'),
+                    self.container('a' * 64, instance='different'),
+                )
+                for payload in cases:
+                    mapping = {self.name: payload, 'a' * 64: payload}
+                    with self.subTest(payload=payload), \
+                            patch.object(mod, 'inspect_container', side_effect=lambda ref: mapping.get(ref)):
+                        with self.assertRaises(RuntimeError):
+                            mod.verify_forced_container(self.cfg, self.name)
+
+    def test_verify_forced_container_unknown_inspect_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_id = Path(tmp) / 'current-id'
+            state_id.write_text('a' * 64)
+            with patch.object(mod.Config, 'state_id', property(lambda _: state_id)), \
+                    patch.object(mod, 'check_private_root'), \
+                    patch.object(mod, 'docker_exists', return_value=True), \
+                    patch.object(mod, 'inspect_container', side_effect=RuntimeError('inspect error')):
+                with self.assertRaisesRegex(RuntimeError, 'inspect error'):
+                    mod.verify_forced_container(self.cfg, self.name)
+
+    def test_force_known_owned_busy_runner_stops_then_retains_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'current-name'
+            state.write_text(self.name)
+            expected = {'id': 'a' * 64, 'name': self.name, 'image': self.cfg.image, 'instance': self.cfg.instance}
+            with patch.object(mod.Config, 'state', property(lambda _: state)), \
+                    patch.object(mod, 'verify_forced_container', return_value=expected), \
+                    patch.object(mod, 'stop_container') as stop, \
+                    patch.object(mod, 'runners', return_value=[dict(self.record(), busy=True)]):
+                with self.assertRaisesRegex(RuntimeError, 'retry later'):
+                    mod.current(self.cfg, dry_run=False, force=True)
+                stop.assert_called_once_with(self.name, expected=expected)
+                self.assertTrue(state.exists())
 
     def test_config_parses_generated_format(self):
         with tempfile.TemporaryDirectory() as tmp:

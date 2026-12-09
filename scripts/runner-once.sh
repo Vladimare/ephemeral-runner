@@ -8,6 +8,7 @@ BASE="/etc/ephemeral-runner/instances/$INSTANCE"
 CONF="$BASE/config.env"
 AUTH="$BASE/auth.curl.conf"
 STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"
+STATE_ID="$STATE_DIR/current-id"
 RUNTIME=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 ENTRYPOINT="$RUNTIME/docker/entrypoint.sh"
 
@@ -57,10 +58,15 @@ TOKEN=$(
 NAME="${RUNNER_PREFIX}-$(date +%s)-$$"
 install -d -o root -g root -m 0700 "$STATE_DIR"
 printf '%s\n' "$NAME" > "$STATE_DIR/current-name"
+rm -f -- "$STATE_ID"
 
 # Backstop if docker run exits unexpectedly. Host cleanup is responsible
 # for API deregistration and state removal; this trap never removes state.
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+cleanup() {
+    local cid=
+    if [[ -f "$STATE_ID" ]]; then cid=$(<"$STATE_ID"); fi
+    docker rm -f "${cid:-$NAME}" >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
 # Registration token never appears in docker inspect, arguments, or container
@@ -68,6 +74,8 @@ trap cleanup EXIT
 printf '%s\n' "$TOKEN" | docker run --rm -i \
     --init \
     --name "$NAME" \
+    --cidfile "$STATE_ID" \
+    --label "io.ephemeral-runner.instance=$INSTANCE" \
     --network "$DOCKER_NETWORK" \
     --user 10001:10001 \
     --cap-drop ALL \

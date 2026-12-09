@@ -110,7 +110,7 @@ sudo /usr/local/libexec/ephemeral-runner/releases/v1/scripts/runner-cleanup.py -
 # based only on a GitHub Idle snapshot.
 ```
 
-Expected idle state: `systemctl is-active` returns `active`, one `Idle` registration on GitHub. On job completion: runner unregisters itself, container is removed, systemd restarts after 60 seconds unless maintenance is armed. Outside maintenance, intentional stop uses forced cleanup and can cancel a job. State clears only after offline/idle deletion and absence are confirmed. Docker may report 143 (128 + SIGTERM), whitelisted in `SuccessExitStatus=143`; code 137 remains a failure.
+Expected idle state: `systemctl is-active` returns `active`, one `Idle` registration on GitHub. On job completion: runner unregisters itself, container is removed, systemd restarts after 60 seconds unless maintenance is armed. Outside maintenance, intentional stop uses forced cleanup and can cancel a job. Forced stop now requires local container identity proof (current-name/current-id/image/instance label) before signaling Docker. State clears only after offline/idle deletion and absence are confirmed. Docker may report 143 (128 + SIGTERM), whitelisted in `SuccessExitStatus=143`; code 137 remains a failure.
 
 The cleanup timer sweeps orphan registrations after crashes and reboots, and tolerates GitHub responses that omit the `ephemeral` field. It fails closed on unknown Docker errors and preserves the current-name file if GitHub deletion cannot be confirmed.
 
