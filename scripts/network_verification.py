@@ -86,14 +86,6 @@ def classify_probe(*, status: Any = None, target: Any = None, family: Any = None
                    dns_ok: bool = True, target_exists: bool = True,
                    result: Any = None, reason: str | None = None) -> str:
     """Unknown or unsupported network state is fail-closed by design."""
-    normalized = normalize_status(status)
-    if normalized in {'BLOCKED', 'REACHABLE'}:
-        return normalized
-    if result is not None:
-        result_value = normalize_status(result)
-        if result_value in {'BLOCKED', 'REACHABLE'}:
-            return result_value
-
     if family == 6 and ipv6_enabled is False:
         return 'NOT_TESTED'
     if family == 6 and ipv6_enabled is None:
@@ -107,6 +99,14 @@ def classify_probe(*, status: Any = None, target: Any = None, family: Any = None
         return 'INCONCLUSIVE'
     if not target_exists:
         return 'INCONCLUSIVE'
+
+    normalized = normalize_status(status)
+    if normalized in {'BLOCKED', 'REACHABLE'}:
+        return normalized
+    if result is not None:
+        result_value = normalize_status(result)
+        if result_value in {'BLOCKED', 'REACHABLE'}:
+            return result_value
     if normalized == 'NOT_TESTED':
         return 'NOT_TESTED'
     if reason and ('dns' in reason.lower() or 'missing' in reason.lower() or 'no usable address family' in reason.lower()):
@@ -115,7 +115,7 @@ def classify_probe(*, status: Any = None, target: Any = None, family: Any = None
 
 
 def probe_target(host: str, *, port: int = 443, family: int | None = None, timeout: float = 1.0) -> Mapping[str, Any]:
-    """Attempt a TCP connection; a timeout or refusal never proves firewall policy."""
+    """Attempt a TCP connection; timeout/refusal never proves an enforced firewall block."""
     if not host:
         raise ValueError('host is required')
     family_order = (family_to_socket(family),)
@@ -134,7 +134,7 @@ def probe_target(host: str, *, port: int = 443, family: int | None = None, timeo
                 sock.connect(sockaddr)
                 return {'status': 'REACHABLE', 'host': host, 'port': port, 'family': family_info}
         except socket.timeout:
-            return {'status': 'BLOCKED', 'host': host, 'port': port, 'family': family_id, 'reason': 'timed out'}
+            return {'status': 'INCONCLUSIVE', 'host': host, 'port': port, 'family': family_id, 'reason': 'timed out'}
         except ConnectionRefusedError:
             return {'status': 'INCONCLUSIVE', 'host': host, 'port': port, 'family': family_id, 'reason': 'connection refused'}
         except OSError as error:
@@ -198,14 +198,22 @@ def run_in_docker_bridge(args: argparse.Namespace) -> list[dict[str, Any]]:
         command.append('--dns-ok')
     else:
         command.append('--dns-fail')
-    for target in args.target:
-        command.extend(['--target', target])
     if args.ipv6_enabled is not None:
         command.append('--ipv6-enabled' if args.ipv6_enabled else '--no-ipv6')
+    for target in args.target:
+        command.extend(['--target', target])
     result = subprocess.run(command, text=True, capture_output=True, timeout=120)
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or 'docker probe failed')
-    data = json.loads(result.stdout)
+    stdout = result.stdout.strip()
+    if not stdout:
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or 'docker probe failed')
+        raise RuntimeError('expected statuses in docker probe output')
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or str(exc)) from exc
+        raise RuntimeError(f'expected JSON docker probe output: {exc}') from exc
     if 'statuses' not in data:
         raise RuntimeError('expected statuses in docker probe output')
     return data['statuses']
@@ -229,6 +237,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.target and not args.docker_network:
         raise ValueError('required: provide --docker-network for a bridge-scoped probe or supply explicit --target values under operator review')
     if args.docker_network:
+        if not args.target:
+            raise ValueError('docker-network probes require at least one --target under operator review')
         report = run_in_docker_bridge(args)
     else:
         targets = []

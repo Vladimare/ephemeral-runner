@@ -9,6 +9,7 @@ class NetworkVerificationTests(unittest.TestCase):
         self.assertEqual('INCONCLUSIVE', net.classify_probe(family=4, ipv6_enabled=True, firewall_backend='unknown', dns_ok=True, target_exists=True))
         self.assertEqual('INCONCLUSIVE', net.classify_probe(family=4, ipv6_enabled=True, firewall_backend='iptables', dns_ok=False, target_exists=True))
         self.assertEqual('INCONCLUSIVE', net.classify_probe(family=4, ipv6_enabled=True, firewall_backend='iptables', dns_ok=True, target_exists=False, target=None))
+        self.assertEqual('NOT_TESTED', net.classify_probe(status='REACHABLE', family=6, ipv6_enabled=False, firewall_backend='unknown', dns_ok=True, target_exists=True))
 
     def test_reachable_and_blocked_statuses_are_preserved(self):
         self.assertEqual('REACHABLE', net.normalize_status('reachable'))
@@ -31,6 +32,12 @@ class NetworkVerificationTests(unittest.TestCase):
         self.assertEqual('INCONCLUSIVE', statuses['missing'])
         self.assertEqual('INCONCLUSIVE', statuses['dns-fail'])
         self.assertEqual('NOT_TESTED', statuses['ipv6-untested'])
+
+    def test_main_exit_is_nonzero_when_any_non_reachable_status_is_present(self):
+        self.assertEqual(1, net.main(['--target', '127.0.0.1:1', '--backend', 'unknown']))
+
+    def test_main_accepts_healthy_target_with_explicit_allow(self):
+        self.assertEqual(0, net.main(['--target', '127.0.0.1:1', '--backend', 'nftables', '--allow-inconclusive']))
 
 
 if __name__ == '__main__':
