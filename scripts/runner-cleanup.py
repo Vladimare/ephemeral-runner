@@ -24,6 +24,8 @@ REPOSITORY_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z')
 LABEL_RE = re.compile(r'[a-z][a-z0-9-]{1,62}\Z')
 PREFIX_RE = re.compile(r'er-[a-z0-9-]{3,32}\Z')
 CONFIG_LINE_RE = re.compile(r'([A-Z_]+)=([A-Za-z0-9_./:@-]+)\Z')
+CONTAINER_ID_RE = re.compile(r'[0-9a-f]{12,64}\Z')
+OWNERSHIP_LABEL = 'io.ephemeral-runner.instance'
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,10 @@ class Config:
     @property
     def state(self):
         return STATE_BASE / self.instance / 'current-name'
+
+    @property
+    def state_id(self):
+        return STATE_BASE / self.instance / 'current-id'
 
     @property
     def maintenance(self):
@@ -171,6 +177,73 @@ def docker_exists(name):
     raise RuntimeError(f'Docker inspect failed for {name}: {proc.stderr.strip()}')
 
 
+def inspect_container(reference):
+    proc = command(['docker', 'container', 'inspect', '--format', '{{json .}}', reference], check=False)
+    if proc.returncode == 0:
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f'Docker inspect returned invalid JSON for {reference}') from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f'Docker inspect returned unexpected payload for {reference}')
+        return data
+    err = proc.stderr.lower()
+    if 'no such object' in err or 'no such container' in err:
+        return None
+    raise RuntimeError(f'Docker inspect failed for {reference}: {proc.stderr.strip()}')
+
+
+def verify_forced_container(cfg, name):
+    if not docker_exists(name):
+        return None
+    if not cfg.state_id.is_file():
+        raise RuntimeError('Container exists but current-id state is missing; refusing forced shutdown')
+    check_private_root(cfg.state_id)
+    expected_id = cfg.state_id.read_text().strip()
+    if not CONTAINER_ID_RE.fullmatch(expected_id):
+        raise RuntimeError('Invalid current-id state; refusing forced shutdown')
+    expected = inspect_container(expected_id)
+    if expected is None:
+        raise RuntimeError('Container identity no longer matches current-id; refusing forced shutdown')
+    named = inspect_container(name)
+    if named is None:
+        raise RuntimeError('Container identity changed during verification; refusing forced shutdown')
+    if expected.get('Id') != named.get('Id'):
+        raise RuntimeError('Container ID mismatch for current runner name; refusing forced shutdown')
+    if expected.get('Name') != '/' + name:
+        raise RuntimeError('Container name mismatch for current-id; refusing forced shutdown')
+    # Config.Image is the launch-time image reference recorded by Docker. It is
+    # compared to this instance's configured immutable runtime image reference.
+    if expected.get('Config', {}).get('Image') != cfg.image:
+        raise RuntimeError('Container image mismatch for current-id; refusing forced shutdown')
+    labels_map = expected.get('Config', {}).get('Labels') or {}
+    if labels_map.get(OWNERSHIP_LABEL) != cfg.instance:
+        raise RuntimeError('Container ownership label mismatch; refusing forced shutdown')
+    return {
+        'id': expected_id,
+        'name': name,
+        'image': cfg.image,
+        'instance': cfg.instance,
+    }
+
+
+def verify_still_matches(expected):
+    current = inspect_container(expected['id'])
+    if current is None:
+        return None
+    if current.get('Name') != '/' + expected['name']:
+        raise RuntimeError('Container name mismatch during forced shutdown; refusing to continue')
+    if current.get('Config', {}).get('Image') != expected['image']:
+        raise RuntimeError('Container image mismatch during forced shutdown; refusing to continue')
+    labels_map = current.get('Config', {}).get('Labels') or {}
+    if labels_map.get(OWNERSHIP_LABEL) != expected['instance']:
+        raise RuntimeError('Container ownership label mismatch during forced shutdown; refusing to continue')
+    named = inspect_container(expected['name'])
+    if named is None or named.get('Id') != expected['id']:
+        raise RuntimeError('Container ID mismatch during forced shutdown; refusing to continue')
+    return current
+
+
 def delete(cfg, runner, dry_run):
     name = runner['name']
     if docker_exists(name):
@@ -218,18 +291,23 @@ def sweep(cfg, dry_run):
     print(f'Sweep: {count} {"eligible" if dry_run else "deleted"}', flush=True)
 
 
-def stop_container(name):
-    if not docker_exists(name):
+def stop_container(name, *, expected):
+    if expected is None:
+        raise RuntimeError('Forced shutdown requires verified container identity')
+    if verify_still_matches(expected) is None:
         return
+    target = expected['id']
     print(f'Stopping Docker container {name}', flush=True)
-    result = command(['docker', 'stop', '--time', '30', name], check=False, timeout=50)
+    result = command(['docker', 'stop', '--time', '30', target], check=False, timeout=50)
     if result.returncode:
         print(f'WARNING: docker stop rc={result.returncode}: {result.stderr.strip()}', file=sys.stderr)
-    if docker_exists(name):
-        removed = command(['docker', 'rm', name], check=False)
-        if removed.returncode and docker_exists(name):
-            command(['docker', 'rm', '-f', name])
-    if docker_exists(name):
+    remaining = verify_still_matches(expected)
+    if remaining is not None:
+        removed = command(['docker', 'rm', expected['id']], check=False)
+        remaining = verify_still_matches(expected)
+        if removed.returncode and remaining is not None:
+            command(['docker', 'rm', '-f', expected['id']])
+    if verify_still_matches(expected) is not None:
         raise RuntimeError(f'Container remains after stop: {name}')
 
 
@@ -240,14 +318,27 @@ def current(cfg, dry_run, *, force=False):
     name = cfg.state.read_text().strip()
     if not cfg.valid_name(name):
         raise RuntimeError(f'Invalid current runner name: {name!r}')
+    found = None
     if dry_run:
         print(f'DRY RUN: current {name}, container_exists={docker_exists(name)}', flush=True)
     elif force:
         print(f'FORCED SHUTDOWN {name}: may cancel an assigned/running job', flush=True)
-        stop_container(name)
+        try:
+            found = [r for r in runners(cfg) if r.get('name') == name]
+        except (RuntimeError, subprocess.TimeoutExpired):
+            print('WARNING: GitHub preflight unavailable; continuing forced shutdown with local container identity checks',
+                  file=sys.stderr, flush=True)
+        if found is not None:
+            for r in found:
+                if not owned(cfg, r):
+                    raise RuntimeError(f'Refusing to stop runner not owned by instance: {name}')
+        expected = verify_forced_container(cfg, name)
+        if expected is not None:
+            stop_container(name, expected=expected)
     elif docker_exists(name):
         raise RuntimeError(f'PENDING {name}: container exists; no stop attempted')
-    found = [r for r in runners(cfg) if r.get('name') == name]
+    if found is None:
+        found = [r for r in runners(cfg) if r.get('name') == name]
     for r in found:
         if not owned(cfg, r):
             raise RuntimeError(f'Refusing to delete registration not owned by instance: {name}')
@@ -262,6 +353,7 @@ def current(cfg, dry_run, *, force=False):
         if any(r.get('name') == name for r in runners(cfg)):
             raise RuntimeError(f'GitHub registration still exists: {name}; state preserved')
         cfg.state.unlink(missing_ok=True)
+        cfg.state_id.unlink(missing_ok=True)
         print(f'Registration absent; cleared state for {name}', flush=True)
 
 

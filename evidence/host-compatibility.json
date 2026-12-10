@@ -1,0 +1,189 @@
+{
+  "checks": [
+    {
+      "detail": "Current runner image requires local Linux x86_64",
+      "name": "platform",
+      "observed": {
+        "architecture": "x86_64",
+        "kernel": "7.0.0-1020-azure",
+        "system": "Linux"
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "Distribution metadata only",
+      "name": "os_release",
+      "observed": {
+        "ID": "ubuntu",
+        "VERSION_ID": "24.04"
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "Required userspace executable present",
+      "name": "tool_bash",
+      "status": "PASS"
+    },
+    {
+      "detail": "Required userspace executable present",
+      "name": "tool_python3",
+      "status": "PASS"
+    },
+    {
+      "detail": "Required userspace executable present",
+      "name": "tool_curl",
+      "status": "PASS"
+    },
+    {
+      "detail": "Required userspace executable present",
+      "name": "tool_docker",
+      "status": "PASS"
+    },
+    {
+      "detail": "Required userspace executable present",
+      "name": "tool_systemctl",
+      "status": "PASS"
+    },
+    {
+      "detail": "Required userspace executable present",
+      "name": "tool_findmnt",
+      "status": "PASS"
+    },
+    {
+      "detail": "Required userspace executable present",
+      "name": "tool_install",
+      "status": "PASS"
+    },
+    {
+      "detail": "PID 1 must be systemd; no units loaded or changed",
+      "name": "systemd",
+      "observed": "systemd 255 (255.4-1ubuntu8.19)",
+      "status": "PASS"
+    },
+    {
+      "detail": "Controllers visible in local hierarchy; delegation/enforcement still untested",
+      "name": "cgroup_v2",
+      "observed": [
+        "cpu",
+        "cpuset",
+        "hugetlb",
+        "io",
+        "memory",
+        "misc",
+        "pids",
+        "rdma"
+      ],
+      "status": "PASS"
+    },
+    {
+      "detail": "No readable swap limit for diagnostic cgroup; root cgroup may omit it",
+      "name": "memory_swap_interface",
+      "status": "UNKNOWN"
+    },
+    {
+      "detail": "Available bytes observed; no workload capacity guarantee",
+      "name": "available_memory",
+      "observed": 14494265344,
+      "status": "PASS"
+    },
+    {
+      "detail": "Local daemon inventory unavailable or malformed; no stderr included",
+      "name": "docker_inventory",
+      "status": "UNKNOWN"
+    },
+    {
+      "detail": "Local Docker backing mount unavailable or malformed",
+      "name": "xfs_project_quota",
+      "status": "UNKNOWN"
+    },
+    {
+      "detail": "Local Docker filesystem capacity unavailable",
+      "name": "available_docker_disk",
+      "status": "UNKNOWN"
+    },
+    {
+      "detail": "Inventory counts only; names, IDs and subnets omitted",
+      "name": "docker_network_inventory",
+      "observed": {
+        "bridge": 1,
+        "total": 3
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "Select --network to inspect an existing dedicated bridge; no network is created",
+      "name": "runner_network",
+      "status": "UNKNOWN"
+    },
+    {
+      "detail": "Frontend identity only; not Docker backend or enforcement",
+      "name": "ipv4_firewall_frontend",
+      "observed": "iptables v1.8.10 (nf_tables)",
+      "status": "PASS"
+    },
+    {
+      "detail": "Frontend identity only; not Docker backend or enforcement",
+      "name": "ipv6_firewall_frontend",
+      "observed": "ip6tables v1.8.10 (nf_tables)",
+      "status": "PASS"
+    },
+    {
+      "detail": "nft executable identity only",
+      "name": "nft_userspace",
+      "observed": "unavailable",
+      "status": "PASS"
+    },
+    {
+      "detail": "Not inferred from frontend versions; verify daemon configuration and live chain ordering separately",
+      "name": "docker_firewall_backend",
+      "status": "UNKNOWN"
+    },
+    {
+      "detail": "Read-only inventory cannot establish actual project quota or cgroup enforcement",
+      "name": "quota_enforcement",
+      "status": "UNKNOWN"
+    }
+  ],
+  "format_version": 1,
+  "integration": [
+    {
+      "name": "image_build_checksum",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "resource_enforcement",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "launcher_mounts",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "systemd_lifecycle",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "github_one_job",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "multi_instance",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "fault_recovery",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "reboot_recovery",
+      "status": "NOT RUN"
+    },
+    {
+      "name": "network_isolation",
+      "status": "NOT RUN"
+    }
+  ],
+  "overall": "UNKNOWN",
+  "production_ready": false,
+  "scope": "local-read-only-inventory"
+}
