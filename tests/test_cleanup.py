@@ -153,6 +153,23 @@ class CleanupTests(unittest.TestCase):
                 stop.assert_called_once_with(self.name, expected=expected)
                 self.assertTrue(state.exists())
 
+    def test_force_no_verified_container_never_falls_back_to_name_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'current-name'
+            state.write_text(self.name)
+            with patch.object(mod.Config, 'state', property(lambda _: state)), \
+                    patch.object(mod, 'runners', return_value=[]), \
+                    patch.object(mod, 'docker_exists', side_effect=[False, True]), \
+                    patch.object(mod, 'stop_container') as stop:
+                with self.assertRaisesRegex(RuntimeError, 'Container exists; state preserved'):
+                    mod.current(self.cfg, dry_run=False, force=True)
+                stop.assert_not_called()
+                self.assertTrue(state.exists())
+
+    def test_stop_container_requires_verified_identity(self):
+        with self.assertRaisesRegex(RuntimeError, 'requires verified container identity'):
+            mod.stop_container(self.name, expected=None)
+
     def test_config_parses_generated_format(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

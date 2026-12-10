@@ -64,8 +64,16 @@ rm -f -- "$STATE_ID"
 # for API deregistration and state removal; this trap never removes state.
 cleanup() {
     local cid=
-    if [[ -f "$STATE_ID" ]]; then cid=$(<"$STATE_ID"); fi
-    docker rm -f "${cid:-$NAME}" >/dev/null 2>&1 || true
+    local inspect=
+    local live_id=
+    local live_instance=
+    [[ -f "$STATE_ID" ]] || return 0
+    cid=$(<"$STATE_ID")
+    [[ "$cid" =~ ^[0-9a-f]{12,64}$ ]] || return 0
+    inspect=$(docker container inspect --format '{{.Id}} {{index .Config.Labels "io.ephemeral-runner.instance"}}' "$cid" 2>/dev/null || true)
+    read -r live_id live_instance <<< "$inspect"
+    [[ "$live_id" == "$cid" && "$live_instance" == "$INSTANCE" ]] || return 0
+    docker rm -f "$cid" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 

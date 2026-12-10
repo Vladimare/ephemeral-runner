@@ -91,6 +91,8 @@ removal (including force if needed). Forced stop is now gated by local Docker
 identity proof before any signal: current name, current-id, configured image and
 `io.ephemeral-runner.instance=$INSTANCE` label must match one container ID.
 Mismatch/unknown inspect/state absence preserves state and returns nonzero.
+Image matching compares Docker's launch-time `Config.Image` reference against
+the instance's configured immutable runtime image reference.
 When GitHub preflight is unavailable, forced stop remains explicitly destructive
 only after this local identity proof. Timeout, Docker uncertainty, failed removal,
 unknown/online/busy registration or failed deletion confirmation preserve state

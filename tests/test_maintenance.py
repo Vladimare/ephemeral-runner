@@ -111,18 +111,20 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_force_is_explicit_and_failure_keeps_state(self):
         self.stop.side_effect = RuntimeError('stop/rm failed')
-        with patch.object(mod, 'runners', return_value=[]), patch.object(mod, 'verify_forced_container', return_value=None):
+        expected = {'id': 'a' * 64, 'name': self.name, 'image': self.cfg.image, 'instance': self.cfg.instance}
+        with patch.object(mod, 'runners', return_value=[]), patch.object(mod, 'verify_forced_container', return_value=expected):
             with self.assertRaises(RuntimeError):
                 mod.current(self.cfg, False, force=True)
-        self.stop.assert_called_once_with(self.name, expected=None)
+        self.stop.assert_called_once_with(self.name, expected=expected)
         self.assertTrue(self.state.exists())
 
     def test_force_timeout_keeps_state(self):
         self.stop.side_effect = subprocess.TimeoutExpired('docker', 50)
-        with patch.object(mod, 'runners', return_value=[]), patch.object(mod, 'verify_forced_container', return_value=None):
+        expected = {'id': 'a' * 64, 'name': self.name, 'image': self.cfg.image, 'instance': self.cfg.instance}
+        with patch.object(mod, 'runners', return_value=[]), patch.object(mod, 'verify_forced_container', return_value=expected):
             with self.assertRaises(subprocess.TimeoutExpired):
                 mod.current(self.cfg, False, force=True)
-        self.stop.assert_called_once_with(self.name, expected=None)
+        self.stop.assert_called_once_with(self.name, expected=expected)
         self.assertTrue(self.state.exists())
 
     def test_no_gate_rejects_resume(self):
@@ -179,10 +181,11 @@ class MaintenanceTests(unittest.TestCase):
             load.assert_not_called()
 
     def test_busy_forced_shutdown_is_logged_but_registration_is_retained(self):
-        with patch.object(mod, 'runners', return_value=[dict(self.row, busy=True)]), patch.object(mod, 'verify_forced_container', return_value=None):
+        with patch.object(mod, 'runners', return_value=[dict(self.row, busy=True)]), \
+                patch.object(mod, 'verify_forced_container', return_value={'id': 'a' * 64, 'name': self.name, 'image': self.cfg.image, 'instance': self.cfg.instance}):
             with self.assertRaises(RuntimeError):
                 mod.current(self.cfg, False, force=True)
-        self.stop.assert_called_once_with(self.name, expected=None)
+        self.stop.assert_called_once_with(self.name, expected={'id': 'a' * 64, 'name': self.name, 'image': self.cfg.image, 'instance': self.cfg.instance})
         self.assertTrue(self.state.exists())
 
     def test_force_refuses_known_unowned_registration_before_stop(self):
@@ -212,15 +215,18 @@ class MaintenanceTests(unittest.TestCase):
     def test_actual_stop_rm_failure_and_timeout_are_errors(self):
         # Override setUp's mock to exercise actual stop/remove control flow.
         original = self.original_stop
+        expected = {'id': 'a' * 64, 'name': self.name, 'image': self.cfg.image, 'instance': self.cfg.instance}
         failed = subprocess.CompletedProcess([], 1, '', 'Docker failure')
-        with patch.object(mod, 'docker_exists', return_value=True), patch.object(mod, 'command', return_value=failed) as cmd:
+        with patch.object(mod, 'verify_still_matches', side_effect=[{'Id': expected['id']}, {'Id': expected['id']}, {'Id': expected['id']}, {'Id': expected['id']}]), \
+                patch.object(mod, 'command', return_value=failed) as cmd:
             with self.assertRaisesRegex(RuntimeError, 'Container remains'):
-                original(self.name)
-            self.assertIn(['docker', 'stop', '--time', '30', self.name], [call.args[0] for call in cmd.call_args_list])
-            self.assertIn(['docker', 'rm', '-f', self.name], [call.args[0] for call in cmd.call_args_list])
-        with patch.object(mod, 'docker_exists', return_value=True), patch.object(mod, 'command', side_effect=subprocess.TimeoutExpired('docker', 50)):
+                original(self.name, expected=expected)
+            self.assertIn(['docker', 'stop', '--time', '30', expected['id']], [call.args[0] for call in cmd.call_args_list])
+            self.assertIn(['docker', 'rm', '-f', expected['id']], [call.args[0] for call in cmd.call_args_list])
+        with patch.object(mod, 'verify_still_matches', return_value={'Id': expected['id']}), \
+                patch.object(mod, 'command', side_effect=subprocess.TimeoutExpired('docker', 50)):
             with self.assertRaises(subprocess.TimeoutExpired):
-                original(self.name)
+                original(self.name, expected=expected)
 
     def test_systemd_exit_and_backoff_contract(self):
         unit = (Path(__file__).resolve().parents[1] / 'systemd/ephemeral-runner@.service').read_text()

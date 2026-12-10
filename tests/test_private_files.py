@@ -79,8 +79,17 @@ class PrivateFiles(unittest.TestCase):
 
     def launcher_validate(self):
         self.marker.unlink(missing_ok=True)
+        env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH']}
+        result = subprocess.run(['bash', str(self.launcher), 'test'], capture_output=True, env=env, timeout=10)
+        return result, self.marker.exists()
+
+    def launcher_run(self, extra_env=None):
+        self.marker.unlink(missing_ok=True)
+        env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH']}
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(['bash', str(self.launcher), 'test'], capture_output=True,
-                                env={**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH']}, timeout=10)
+                                env=env, timeout=10)
         return result, self.marker.exists()
 
     def rejected_by_both(self):
@@ -166,3 +175,82 @@ class PrivateFiles(unittest.TestCase):
                 patch.object(mod, 'command') as command:
             mod.main()
             command.assert_not_called()
+
+    def test_exit_trap_missing_cidfile_or_bad_identity_never_fallbacks_to_name(self):
+        scripts = self.launcher.parent
+        self.launcher.write_text(self.launcher.read_text().replace(
+            'STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"', f'STATE_DIR="{self.root}/state"'))
+        (scripts / 'runner-resources.py').write_text('print("runner:v1")\n')
+        (self.bin / 'curl').write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"token":"fixture"}\'\n')
+        (self.bin / 'curl').chmod(0o755)
+        (self.bin / 'install').write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1]).mkdir(parents=True, exist_ok=True)\n')
+        (self.bin / 'install').chmod(0o755)
+        calls = self.root / 'docker-calls.log'
+        docker = self.bin / 'docker'
+        docker.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            f'echo "$*" >> {str(calls)!r}\n'
+            'case "${1:-}" in\n'
+            '  network) echo bridge ;;\n'
+            '  image) ;;\n'
+            '  run)\n'
+            '    cidfile=""\n'
+            '    args=("$@")\n'
+            '    for ((i=0; i<${#args[@]}-1; i++)); do\n'
+            '      if [[ "${args[$i]}" == "--cidfile" ]]; then cidfile="${args[$((i+1))]}"; fi\n'
+            '    done\n'
+            '    if [[ "${SCENARIO:-}" != "missing" ]]; then printf "%s\\n" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" > "$cidfile"; fi\n'
+            '    exit 1 ;;\n'
+            '  container)\n'
+            '    if [[ "${SCENARIO:-}" == "label" ]]; then echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa other"; exit 0; fi\n'
+            '    if [[ "${SCENARIO:-}" == "old" ]]; then echo "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb test"; exit 0; fi\n'
+            '    exit 1 ;;\n'
+            '  rm) ;;\n'
+            'esac\n')
+        docker.chmod(0o755)
+        for scenario in ('missing', 'label', 'old'):
+            with self.subTest(scenario=scenario):
+                calls.unlink(missing_ok=True)
+                result, _ = self.launcher_run({'SCENARIO': scenario})
+                self.assertNotEqual(0, result.returncode)
+                entries = calls.read_text().splitlines() if calls.exists() else []
+                self.assertTrue(any(line.startswith('run ') for line in entries))
+                self.assertFalse(any(line.startswith('rm -f er-test-12345678-') for line in entries))
+                self.assertFalse(any(line.startswith('rm -f aaaaaaaaa') for line in entries))
+
+    def test_exit_trap_removes_only_verified_container_id(self):
+        scripts = self.launcher.parent
+        self.launcher.write_text(self.launcher.read_text().replace(
+            'STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"', f'STATE_DIR="{self.root}/state"'))
+        (scripts / 'runner-resources.py').write_text('print("runner:v1")\n')
+        (self.bin / 'curl').write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"token":"fixture"}\'\n')
+        (self.bin / 'curl').chmod(0o755)
+        (self.bin / 'install').write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1]).mkdir(parents=True, exist_ok=True)\n')
+        (self.bin / 'install').chmod(0o755)
+        calls = self.root / 'docker-calls.log'
+        docker = self.bin / 'docker'
+        docker.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            f'echo "$*" >> {str(calls)!r}\n'
+            'case "${1:-}" in\n'
+            '  network) echo bridge ;;\n'
+            '  image) ;;\n'
+            '  run)\n'
+            '    cidfile=""\n'
+            '    args=("$@")\n'
+            '    for ((i=0; i<${#args[@]}-1; i++)); do\n'
+            '      if [[ "${args[$i]}" == "--cidfile" ]]; then cidfile="${args[$((i+1))]}"; fi\n'
+            '    done\n'
+            '    printf "%s\\n" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" > "$cidfile"\n'
+            '    exit 1 ;;\n'
+            '  container) echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa test" ;;\n'
+            '  rm) ;;\n'
+            'esac\n')
+        docker.chmod(0o755)
+        result, _ = self.launcher_run()
+        self.assertNotEqual(0, result.returncode)
+        entries = calls.read_text().splitlines()
+        self.assertIn('rm -f aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', entries)
+        self.assertFalse(any(line.startswith('rm -f er-test-12345678-') for line in entries))

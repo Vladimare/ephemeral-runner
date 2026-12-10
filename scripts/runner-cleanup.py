@@ -212,6 +212,8 @@ def verify_forced_container(cfg, name):
         raise RuntimeError('Container ID mismatch for current runner name; refusing forced shutdown')
     if expected.get('Name') != '/' + name:
         raise RuntimeError('Container name mismatch for current-id; refusing forced shutdown')
+    # Config.Image is the launch-time image reference recorded by Docker. It is
+    # compared to this instance's configured immutable runtime image reference.
     if expected.get('Config', {}).get('Image') != cfg.image:
         raise RuntimeError('Container image mismatch for current-id; refusing forced shutdown')
     labels_map = expected.get('Config', {}).get('Labels') or {}
@@ -289,33 +291,23 @@ def sweep(cfg, dry_run):
     print(f'Sweep: {count} {"eligible" if dry_run else "deleted"}', flush=True)
 
 
-def stop_container(name, *, expected=None):
-    if expected is None and not docker_exists(name):
+def stop_container(name, *, expected):
+    if expected is None:
+        raise RuntimeError('Forced shutdown requires verified container identity')
+    if verify_still_matches(expected) is None:
         return
-    target = name
-    if expected is not None:
-        if verify_still_matches(expected) is None:
-            return
-        target = expected['id']
+    target = expected['id']
     print(f'Stopping Docker container {name}', flush=True)
     result = command(['docker', 'stop', '--time', '30', target], check=False, timeout=50)
     if result.returncode:
         print(f'WARNING: docker stop rc={result.returncode}: {result.stderr.strip()}', file=sys.stderr)
-    if expected is not None:
+    remaining = verify_still_matches(expected)
+    if remaining is not None:
+        removed = command(['docker', 'rm', expected['id']], check=False)
         remaining = verify_still_matches(expected)
-        if remaining is not None:
-            removed = command(['docker', 'rm', expected['id']], check=False)
-            remaining = verify_still_matches(expected)
-            if removed.returncode and remaining is not None:
-                command(['docker', 'rm', '-f', expected['id']])
-        if verify_still_matches(expected) is not None:
-            raise RuntimeError(f'Container remains after stop: {name}')
-        return
-    if docker_exists(name):
-        removed = command(['docker', 'rm', name], check=False)
-        if removed.returncode and docker_exists(name):
-            command(['docker', 'rm', '-f', name])
-    if docker_exists(name):
+        if removed.returncode and remaining is not None:
+            command(['docker', 'rm', '-f', expected['id']])
+    if verify_still_matches(expected) is not None:
         raise RuntimeError(f'Container remains after stop: {name}')
 
 
@@ -340,7 +332,9 @@ def current(cfg, dry_run, *, force=False):
             for r in found:
                 if not owned(cfg, r):
                     raise RuntimeError(f'Refusing to stop runner not owned by instance: {name}')
-        stop_container(name, expected=verify_forced_container(cfg, name))
+        expected = verify_forced_container(cfg, name)
+        if expected is not None:
+            stop_container(name, expected=expected)
     elif docker_exists(name):
         raise RuntimeError(f'PENDING {name}: container exists; no stop attempted')
     if found is None:
