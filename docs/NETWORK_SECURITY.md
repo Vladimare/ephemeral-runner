@@ -16,6 +16,51 @@ On a new host, verify and configure **both INPUT and FORWARD paths** (as appropr
 - Check how Docker modifies iptables/nftables and the order of the relevant base chains. Do not blindly `flush ruleset` or assume a single nftables rule covers Docker's forwarding rules.
 - Verify isolation with an intentionally benign test container on that network before accepting workflows; block access to host SSH, LAN services, and any metadata endpoints.
 
+## Network verification harness (opt-in, non-destructive)
+
+This repository does not claim that a Docker bridge is an isolation boundary. The named bridge precondition is a deployment gate, not a firewall claim. A host can have a bridge network and still permit access to the host, LAN, loopback, local RFC1918/ULA/link-local ranges, metadata services and sibling runner containers unless the host firewall and Docker forwarding policy explicitly block them. This is the same network gate tracked in [issue #11](https://github.com/Vladimare/ephemeral-runner/issues/11); it remains a disposable-host validation step and is not proof of a hardened production deployment.
+
+Use the opt-in harness only on a disposable Linux host that is already being used for runners, and never on an active production host without explicit permission. It does not install or flush firewall rules, and it does not assume Docker's backend is `nftables` or `iptables`.
+
+```bash
+# Example: run the probe from a disposable container attached to the same runner bridge.
+# Replace the target addresses with operator-controlled listeners on the host/LAN or sibling network.
+# The image must already exist locally as a pinned sha256 digest; do not auto-pull.
+sudo python3 scripts/network_verification.py --json \
+  --docker-network er-ci \
+  --docker-image sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+  --backend unknown \
+  --ipv6-enabled \
+  --target 10.0.0.5:22 \
+  --target 192.168.0.10:443 \
+  --target [fc00::5]:443
+```
+
+The harness classifies each probe result as `BLOCKED`, `REACHABLE`, `INCONCLUSIVE`, or `NOT_TESTED` and fails closed for unknown firewall backends, DNS failures, missing targets, and IPv6 when it is not enabled or not tested. `CONNECTION REFUSED` and `missing target` are not treated as proof of a firewall; they only mean the test endpoint was not reachable or was not present. Operators should test only known listeners they control, not arbitrary third-party hosts.
+
+Suggested disposable-host checks:
+
+- Host gateway and host services over IPv4/IPv6 when enabled
+- Loopback, link-local, RFC1918, ULA and LAN ranges that should not be reachable from the runner bridge
+- Sibling runner-to-runner connectivity on the same bridge, with an explicit allow/deny expectation
+- Public HTTPS and required DNS for GitHub, not arbitrary internet scanning
+- Docker backend behavior (`docker info` and the relevant chain order) before and after a restart or firewall change
+
+No result is a blanket claim that the Docker bridge is isolated. The project deliberately refuses to auto-install or rewrite any host firewall rules.
+
+### Example operator policy checklist (documentation only; not auto-installed)
+
+The following is not executable as-is. It is a host-specific plan an operator must adapt to the real Docker bridge interface, actual subnet, firewall backend, IPv4/IPv6 policy, and host INPUT/FORWARD rules before any production change. This repository does not run or install it.
+
+1. Identify the actual Linux bridge interface for the named Docker network (`docker network inspect <name>` and `ip link show`), not the network name itself.
+2. Record the actual IPv4/IPv6 subnets, host gateway, loopback, link-local and metadata ranges used on the disposable host.
+3. Review Docker's backend ordering and the host INPUT/FORWARD chains (`iptables -S`, `ip6tables -S`, `nft list ruleset`) before and after a firewall/service restart.
+4. Verify that bridge-to-host and bridge-to-LAN traffic is blocked or explicitly allowed based on the reviewed operator policy.
+5. Confirm sibling-runner reachability on the same bridge matches the intended allow/deny model.
+6. Treat all real host/LAN/sibling/IPv6 isolation checks as `NOT RUN` until they are executed on a disposable VM/host with known-live listeners under explicit operator control.
+
+This checklist does not replace a disposable-host test. Confirm the exact bridge, Docker backend, chain ordering and installed firewall on the real host before enabling any production traffic.
+
 ## Process isolation
 
 Containers run as UID:GID `10001:10001`, with `--cap-drop ALL`, `no-new-privileges`, `--pids-limit 512`, `--init` and no persistent volumes. The host-file mount is a read-only, root-controlled entrypoint; `/tmp` and `/dev/shm` use sized memory-backed mounts. Docker socket, host home, SSH keys and PAT are not mounted. Jobs have the permissions of the unprivileged container user but **can execute arbitrary code within its container** and reach anything permitted by its network policy.
