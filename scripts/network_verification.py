@@ -175,6 +175,10 @@ def verify_targets(targets: Sequence[Mapping[str, Any]] | None = None, *, firewa
         port = int(target.get('port', 443))
         if host is None or host == 'gateway':
             result = {'status': 'NOT_TESTED', 'name': name, 'reason': 'missing target'}
+        elif family == 6 and ipv6_enabled is False:
+            result = {'status': 'NOT_TESTED', 'name': name, 'reason': 'IPv6 disabled or not enabled'}
+        elif family == 6 and ipv6_enabled is None:
+            result = {'status': 'NOT_TESTED', 'name': name, 'reason': 'IPv6 not evaluated'}
         else:
             result = probe_target(host, port=port, family=family)
         status = classify_probe(
@@ -212,15 +216,12 @@ def validate_docker_network(name: str) -> str:
         raise RuntimeError(f'unable to inspect docker network {normalized!r}: {exc}') from exc
     if not isinstance(payload, list) or not payload:
         raise ValueError(f'docker network not found: {normalized!r}')
-    network = payload[0]
-    if network.get('Driver') not in {'bridge', 'null'}:
-        # Allow explicitly named bridge networks but reject host/none style resources.
-        pass
-    if network.get('Options', {}).get('com.docker.network.bridge.name'):
-        return normalized
-    if network.get('Driver') == 'bridge':
-        return normalized
-    raise ValueError(f'docker network must be a bridge network: {normalized!r}')
+    network = next((item for item in payload if item.get('Name') == normalized), None)
+    if network is None:
+        raise ValueError(f'docker network not found: {normalized!r}')
+    if network.get('Driver') != 'bridge':
+        raise ValueError(f'docker network must be a bridge network: {normalized!r}')
+    return normalized
 
 
 def validate_docker_image(image: str) -> str:
@@ -236,7 +237,7 @@ def validate_docker_image(image: str) -> str:
     return image.strip()
 
 
-def run_in_docker_bridge(args: argparse.Namespace) -> list[dict[str, Any]]:
+def run_in_docker_bridge(args: argparse.Namespace) -> dict[str, Any]:
     network_name = validate_docker_network(args.docker_network)
     image_name = validate_docker_image(args.docker_image)
     repo_root = str(Path(__file__).resolve().parents[1])
@@ -257,17 +258,19 @@ def run_in_docker_bridge(args: argparse.Namespace) -> list[dict[str, Any]]:
     stdout = result.stdout.strip()
     if not stdout:
         if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or 'docker probe failed')
+            raise RuntimeError(f'docker probe exited {result.returncode}')
         raise RuntimeError('expected statuses in docker probe output')
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or str(exc)) from exc
         raise RuntimeError(f'expected JSON docker probe output: {exc}') from exc
     if 'statuses' not in data:
         raise RuntimeError('expected statuses in docker probe output')
-    return data['statuses']
+    return {
+        'statuses': data['statuses'],
+        'exit_code': result.returncode,
+        'execution_error': f'docker probe exited {result.returncode}' if result.returncode else None,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -291,13 +294,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.docker_network:
         if not args.target:
             raise ValueError('docker-network probes require at least one --target under operator review')
-        report = run_in_docker_bridge(args)
+        docker_result = run_in_docker_bridge(args)
+        report = docker_result['statuses']
+        status_code = docker_result['exit_code']
     else:
         targets = []
         for entry in args.target:
             host, port, family = parse_target(entry)
             targets.append({'name': host, 'target': host, 'port': port, 'family': family})
         report = verify_targets(targets, firewall_backend=args.backend, dns_ok=args.dns_ok, ipv6_enabled=args.ipv6_enabled)
+        status_code = 0
     if args.json:
         payload = {
             'statuses': report,
@@ -307,12 +313,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             'isolation_verified': False,
             'policy_result': 'NOT_EVALUATED',
         }
+        if args.docker_network:
+            payload['execution_exit_code'] = status_code
+            payload['execution_error'] = docker_result.get('execution_error')
         json.dump(payload, sys.stdout, indent=2, sort_keys=True)
         print()
     else:
         for row in report:
             print(f"{row['name']}: {row['status']} ({row.get('reason') or 'no reason'})")
-    return 0
+    return status_code
 
 
 if __name__ == '__main__':

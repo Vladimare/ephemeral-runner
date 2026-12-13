@@ -62,8 +62,24 @@ class NetworkVerificationTests(unittest.TestCase):
         with mock.patch.object(net, 'shutil') as fake_shutil, mock.patch.object(net.subprocess, 'run') as run_mock:
             fake_shutil.which.return_value = '/usr/bin/docker'
             run_mock.return_value.returncode = 0
-            run_mock.return_value.stdout = json.dumps([{'Driver': 'bridge'}])
+            run_mock.return_value.stdout = json.dumps([{'Name': 'er-ci', 'Driver': 'bridge'}])
             self.assertEqual('er-ci', net.validate_docker_network('er-ci'))
+        with mock.patch.object(net, 'shutil') as fake_shutil, mock.patch.object(net.subprocess, 'run') as run_mock:
+            fake_shutil.which.return_value = '/usr/bin/docker'
+            run_mock.return_value.returncode = 0
+            run_mock.return_value.stdout = json.dumps([{'Name': 'er-ci', 'Driver': 'host'}])
+            self.assertRaises(ValueError, net.validate_docker_network, 'er-ci')
+
+    def test_verify_targets_skips_ipv6_probe_when_disabled_or_unknown(self):
+        with mock.patch.object(net, 'probe_target', return_value={'status': 'REACHABLE'}) as probe_mock:
+            report = net.verify_targets([
+                {'name': 'ipv4', 'target': '127.0.0.1', 'port': 22, 'family': 4},
+                {'name': 'ipv6-disabled', 'target': '::1', 'port': 22, 'family': 6},
+                {'name': 'ipv6-unknown', 'target': '::1', 'port': 22, 'family': 6},
+            ], firewall_backend='nftables', dns_ok=True, ipv6_enabled=False)
+            self.assertEqual('NOT_TESTED', report[1]['status'])
+            self.assertEqual('NOT_TESTED', report[2]['status'])
+            self.assertEqual(1, probe_mock.call_count)
 
     def test_main_reports_observation_only_and_keeps_json_truthful(self):
         stdout = io.StringIO()
@@ -72,6 +88,23 @@ class NetworkVerificationTests(unittest.TestCase):
         payload = json.loads(stdout.getvalue())
         self.assertFalse(payload['isolation_verified'])
         self.assertEqual('NOT_EVALUATED', payload['policy_result'])
+
+    def test_docker_probe_keeps_structured_evidence_on_nonzero_exit(self):
+        args = type('Args', (), {
+            'docker_network': 'er-ci',
+            'docker_image': 'sha256:' + 'a' * 64,
+            'backend': 'unknown',
+            'dns_ok': True,
+            'ipv6_enabled': None,
+            'target': ['127.0.0.1:22'],
+        })()
+        with mock.patch.object(net, 'validate_docker_network', return_value='er-ci'), \
+             mock.patch.object(net, 'validate_docker_image', return_value='sha256:' + 'a' * 64), \
+             mock.patch.object(net.subprocess, 'run') as run_mock:
+            run_mock.return_value = type('Result', (), {'returncode': 1, 'stdout': json.dumps({'statuses': [{'name': 'probe', 'status': 'INCONCLUSIVE'}]}), 'stderr': 'runtime failure'})()
+            result = net.run_in_docker_bridge(args)
+            self.assertEqual(1, result['exit_code'])
+            self.assertIn('probe', result['statuses'][0]['name'])
 
     def test_main_accepts_healthy_target_with_explicit_allow(self):
         self.assertEqual(0, net.main(['--target', '127.0.0.1:1', '--backend', 'nftables']))
