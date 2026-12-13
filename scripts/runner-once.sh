@@ -9,6 +9,7 @@ CONF="$BASE/config.env"
 AUTH="$BASE/auth.curl.conf"
 STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"
 STATE_ID="$STATE_DIR/current-id"
+STATE_IMAGE="$STATE_DIR/current-image"
 RUNTIME=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 ENTRYPOINT="$RUNTIME/docker/entrypoint.sh"
 
@@ -59,6 +60,9 @@ NAME="${RUNNER_PREFIX}-$(date +%s)-$$"
 install -d -o root -g root -m 0700 "$STATE_DIR"
 printf '%s\n' "$NAME" > "$STATE_DIR/current-name"
 rm -f -- "$STATE_ID"
+rm -f -- "$STATE_IMAGE"
+[[ "$RUNNER_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Pinned launch image must be immutable sha256 id' >&2; exit 2; }
+printf '%s\n' "$RUNNER_IMAGE" > "$STATE_IMAGE"
 
 # Backstop if docker run exits unexpectedly. Host cleanup is responsible
 # for API deregistration and state removal; this trap never removes state.

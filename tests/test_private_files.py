@@ -180,7 +180,7 @@ class PrivateFiles(unittest.TestCase):
         scripts = self.launcher.parent
         self.launcher.write_text(self.launcher.read_text().replace(
             'STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"', f'STATE_DIR="{self.root}/state"'))
-        (scripts / 'runner-resources.py').write_text('print("runner:v1")\n')
+        (scripts / 'runner-resources.py').write_text('print("sha256:' + 'b' * 64 + '")\n')
         (self.bin / 'curl').write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"token":"fixture"}\'\n')
         (self.bin / 'curl').chmod(0o755)
         (self.bin / 'install').write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1]).mkdir(parents=True, exist_ok=True)\n')
@@ -223,7 +223,7 @@ class PrivateFiles(unittest.TestCase):
         scripts = self.launcher.parent
         self.launcher.write_text(self.launcher.read_text().replace(
             'STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"', f'STATE_DIR="{self.root}/state"'))
-        (scripts / 'runner-resources.py').write_text('print("runner:v1")\n')
+        (scripts / 'runner-resources.py').write_text('print("sha256:' + 'b' * 64 + '")\n')
         (self.bin / 'curl').write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"token":"fixture"}\'\n')
         (self.bin / 'curl').chmod(0o755)
         (self.bin / 'install').write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1]).mkdir(parents=True, exist_ok=True)\n')
@@ -255,12 +255,12 @@ class PrivateFiles(unittest.TestCase):
         self.assertIn('rm -f aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', entries)
         self.assertFalse(any(line.startswith('rm -f er-test-12345678-') for line in entries))
 
-    def test_launcher_persists_current_name_and_current_id_with_cidfile(self):
+    def test_launcher_persists_current_name_current_id_and_pinned_image_with_cidfile(self):
         scripts = self.launcher.parent
         state_dir = self.root / 'state'
         self.launcher.write_text(self.launcher.read_text().replace(
             'STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"', f'STATE_DIR="{state_dir}"'))
-        (scripts / 'runner-resources.py').write_text('print("runner:v1")\n')
+        (scripts / 'runner-resources.py').write_text('print("sha256:' + 'b' * 64 + '")\n')
         (self.bin / 'curl').write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"token":"fixture"}\'\n')
         (self.bin / 'curl').chmod(0o755)
         (self.bin / 'install').write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1]).mkdir(parents=True, exist_ok=True)\n')
@@ -291,6 +291,7 @@ class PrivateFiles(unittest.TestCase):
         name = (state_dir / 'current-name').read_text().strip()
         self.assertRegex(name, r'^er-test-12345678-[0-9]+-[0-9]+$')
         self.assertEqual('a' * 64, (state_dir / 'current-id').read_text().strip())
+        self.assertEqual('sha256:' + 'b' * 64, (state_dir / 'current-image').read_text().strip())
         entries = calls.read_text().splitlines()
         self.assertTrue(any('--cidfile' in line and str(state_dir / 'current-id') in line for line in entries))
         self.assertIn('rm -f aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', entries)

@@ -25,6 +25,7 @@ LABEL_RE = re.compile(r'[a-z][a-z0-9-]{1,62}\Z')
 PREFIX_RE = re.compile(r'er-[a-z0-9-]{3,32}\Z')
 CONFIG_LINE_RE = re.compile(r'([A-Z_]+)=([A-Za-z0-9_./:@-]+)\Z')
 CONTAINER_ID_RE = re.compile(r'[0-9a-f]{12,64}\Z')
+IMAGE_ID_RE = re.compile(r'sha256:[0-9a-f]{64}\Z')
 OWNERSHIP_LABEL = 'io.ephemeral-runner.instance'
 
 
@@ -48,6 +49,10 @@ class Config:
     @property
     def state_id(self):
         return STATE_BASE / self.instance / 'current-id'
+
+    @property
+    def state_image(self):
+        return STATE_BASE / self.instance / 'current-image'
 
     @property
     def maintenance(self):
@@ -198,10 +203,16 @@ def verify_forced_container(cfg, name):
         return None
     if not cfg.state_id.is_file():
         raise RuntimeError('Container exists but current-id state is missing; refusing forced shutdown')
+    if not cfg.state_image.is_file():
+        raise RuntimeError('Container exists but current-image state is missing; refusing forced shutdown')
     check_private_root(cfg.state_id)
+    check_private_root(cfg.state_image)
     expected_id = cfg.state_id.read_text().strip()
+    expected_image = cfg.state_image.read_text().strip()
     if not CONTAINER_ID_RE.fullmatch(expected_id):
         raise RuntimeError('Invalid current-id state; refusing forced shutdown')
+    if not IMAGE_ID_RE.fullmatch(expected_image):
+        raise RuntimeError('Invalid current-image state; refusing forced shutdown')
     expected = inspect_container(expected_id)
     if expected is None:
         raise RuntimeError('Container identity no longer matches current-id; refusing forced shutdown')
@@ -212,9 +223,7 @@ def verify_forced_container(cfg, name):
         raise RuntimeError('Container ID mismatch for current runner name; refusing forced shutdown')
     if expected.get('Name') != '/' + name:
         raise RuntimeError('Container name mismatch for current-id; refusing forced shutdown')
-    # Config.Image is the launch-time image reference recorded by Docker. It is
-    # compared to this instance's configured immutable runtime image reference.
-    if expected.get('Config', {}).get('Image') != cfg.image:
+    if expected.get('Config', {}).get('Image') != expected_image:
         raise RuntimeError('Container image mismatch for current-id; refusing forced shutdown')
     labels_map = expected.get('Config', {}).get('Labels') or {}
     if labels_map.get(OWNERSHIP_LABEL) != cfg.instance:
@@ -222,7 +231,7 @@ def verify_forced_container(cfg, name):
     return {
         'id': expected_id,
         'name': name,
-        'image': cfg.image,
+        'image': expected_image,
         'instance': cfg.instance,
     }
 
@@ -335,6 +344,7 @@ def current(cfg, dry_run, *, force=False):
         expected = verify_forced_container(cfg, name)
         if expected is not None:
             stop_container(name, expected=expected)
+        found = None
     elif docker_exists(name):
         raise RuntimeError(f'PENDING {name}: container exists; no stop attempted')
     if found is None:
@@ -354,6 +364,7 @@ def current(cfg, dry_run, *, force=False):
             raise RuntimeError(f'GitHub registration still exists: {name}; state preserved')
         cfg.state.unlink(missing_ok=True)
         cfg.state_id.unlink(missing_ok=True)
+        cfg.state_image.unlink(missing_ok=True)
         print(f'Registration absent; cleared state for {name}', flush=True)
 
 
