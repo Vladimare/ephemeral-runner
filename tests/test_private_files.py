@@ -134,6 +134,15 @@ class PrivateFiles(unittest.TestCase):
                     file.write_bytes(contents)
                     file.chmod(0o600)
 
+    def test_group_writable_root_owned_parent_rejected_for_root(self):
+        if os.geteuid() != 0:
+            self.skipTest('requires root ownership checks')
+        for parent in (self.root, self.base, self.home):
+            original = parent.stat().st_mode & 0o777
+            parent.chmod(0o775)
+            self.rejected_by_both()
+            parent.chmod(original)
+
     def test_writable_parents_rejected_by_both(self):
         for parent in (self.root, self.base, self.home):
             original = parent.stat().st_mode & 0o777
