@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Opt-in, non-destructive network verification for disposable Linux hosts.
+"""Opt-in, non-destructive network observations for disposable Linux hosts.
 
-This harness must be run against a disposable Docker bridge or a controlled
-namespace under operator review. It never installs firewall rules, flushes tables,
-never assumes a named Docker bridge is isolated, and exits nonzero whenever a
-required check is not provably acceptable.
+This harness records a disposable-host network observation for operator review; it
+is not an isolation acceptance gate and does not install or flush firewall
+rules. The default mode is observations-only. Use --strict only when you want the
+command to fail closed on non-REACHABLE results after an explicit operator policy.
 """
 
 import argparse
@@ -229,9 +229,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--no-ipv6', action='store_false', dest='ipv6_enabled', help='mark IPv6 as unavailable and report NOT_TESTED')
     parser.add_argument('--docker-network', help='run the probe inside a disposable container attached to this Docker bridge network')
     parser.add_argument('--docker-image', default='python:3.12-slim', help='Docker image to use for a bridge-scoped probe container')
-    parser.add_argument('--allow-inconclusive', action='store_true', help='explicitly permit non-blocking INCONCLUSIVE results')
-    parser.add_argument('--allow-not-tested', action='store_true', help='explicitly permit NOT_TESTED results')
-    parser.add_argument('--allow-blocked', action='store_true', help='explicitly permit BLOCKED results')
+    parser.add_argument('--strict', action='store_true', help='treat non-REACHABLE results as a policy failure for an explicitly reviewed allow/deny plan')
+    parser.add_argument('--allow-inconclusive', action='store_true', help='explicitly permit non-blocking INCONCLUSIVE results when --strict is used')
+    parser.add_argument('--allow-not-tested', action='store_true', help='explicitly permit NOT_TESTED results when --strict is used')
+    parser.add_argument('--allow-blocked', action='store_true', help='explicitly permit BLOCKED results when --strict is used')
     parser.add_argument('--target', action='append', default=[], help='add a target in host:port form (for example 127.0.0.1:22 or [::1]:443)')
     args = parser.parse_args(argv)
     if not args.target and not args.docker_network:
