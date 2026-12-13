@@ -154,13 +154,34 @@ class InstallerTests(unittest.TestCase):
                 raise RuntimeError('reload unavailable')
             return command(args)
         self.installer.run = fail
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, 'reload unavailable'):
             self.installer.instance('upgrade', 'a', 'v2')
         self.assertEqual('profiles/v1', os.readlink(self.home() / 'current'))
         self.assertTrue((self.installer.base / 'transaction-a.json').exists())
         self.installer.run = command
         self.installer.instance('recover', 'a')
         self.assertFalse((self.installer.base / 'transaction-a.json').exists())
+
+    def test_rollback_failure_keeps_journal_and_surfaces_recovery_action(self):
+        self.install()
+        self.installer.runtime_install('v2')
+        journal = self.installer.base / 'transaction-a.json'
+
+        def fail(args):
+            if args == ['systemctl', 'daemon-reload']:
+                raise RuntimeError('reload unavailable')
+            return command(args)
+
+        self.installer.run = fail
+        with self.assertRaisesRegex(RuntimeError, 'rollback failed') as caught:
+            self.installer.instance('upgrade', 'a', 'v2')
+        self.assertIn('journal retained at', str(caught.exception))
+        self.assertIn('run recover --instance a', str(caught.exception))
+        self.assertTrue(journal.exists())
+
+        self.installer.run = command
+        self.installer.instance('recover', 'a')
+        self.assertFalse(journal.exists())
 
     def test_new_instance_daemon_reload_failure_recovers_then_retries(self):
         failures = 1
