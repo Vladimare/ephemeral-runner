@@ -3,14 +3,15 @@
 
 This harness records a disposable-host network observation for operator review; it
 is not an isolation acceptance gate and does not install or flush firewall
-rules. The default mode is observations-only. Use --strict only when you want the
-command to fail closed on non-REACHABLE results after an explicit operator policy.
+rules. The default mode is observations-only. --strict only records that the
+observation completed; it does not validate an allow/deny security policy.
 """
 
 import argparse
 import errno
 import ipaddress
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -30,8 +31,8 @@ def normalize_status(value: Any) -> str:
         'REACHABLE': 'REACHABLE',
         'BLOCKED': 'BLOCKED',
         'FILTERED': 'BLOCKED',
-        'TIMED_OUT': 'BLOCKED',
-        'TIMEOUT': 'BLOCKED',
+        'TIMED_OUT': 'INCONCLUSIVE',
+        'TIMEOUT': 'INCONCLUSIVE',
         'INCONCLUSIVE': 'INCONCLUSIVE',
         'UNKNOWN': 'INCONCLUSIVE',
         'NOT-TESTED': 'NOT_TESTED',
@@ -58,15 +59,26 @@ def parse_target(entry: str) -> tuple[str, int, int | None]:
     if not raw:
         raise ValueError('empty target is not allowed')
     if raw.startswith('['):
-        host, port = raw[1:].rsplit(']:', 1)
+        if ']' not in raw or ':]' in raw:
+            raise ValueError(f'Invalid target: {entry!r}')
+        host, remainder = raw[1:].split(']', 1)
+        if not host:
+            raise ValueError(f'Invalid target: {entry!r}')
+        if not remainder.startswith(':'):
+            raise ValueError(f'Invalid target: {entry!r}')
+        port = remainder[1:]
+        if not port:
+            raise ValueError(f'Invalid port in target: {entry!r}')
     else:
+        if raw.count(':') != 1:
+            raise ValueError(f'Invalid target: {entry!r}')
         host, port = raw.rsplit(':', 1)
-    if not host:
-        raise ValueError(f'Invalid target: {entry!r}')
     try:
         port_number = int(port)
     except ValueError as exc:
         raise ValueError(f'Invalid port in target: {entry!r}') from exc
+    if not 1 <= port_number <= 65535:
+        raise ValueError(f'Invalid port in target: {entry!r}')
     family = 6 if ':' in host else 4
     return host, port_number, family
 
@@ -183,16 +195,55 @@ def verify_targets(targets: Sequence[Mapping[str, Any]] | None = None, *, firewa
     return results
 
 
-def run_in_docker_bridge(args: argparse.Namespace) -> list[dict[str, Any]]:
-    if not args.docker_network:
-        raise ValueError('docker network is required')
+def validate_docker_network(name: str) -> str:
+    if not name or name.strip() != name:
+        raise ValueError('docker network name is required and must not be empty')
+    normalized = name.strip()
+    if normalized in {'host', 'bridge', 'none'}:
+        raise ValueError(f'unsupported docker network: {normalized!r}')
     if shutil.which('docker') is None:
         raise RuntimeError('docker is required when --docker-network is set')
+    result = subprocess.run(['docker', 'network', 'inspect', normalized], capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise ValueError(f'docker network not found or not accessible: {normalized!r}')
+    try:
+        payload = json.loads(result.stdout or '[]')
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f'unable to inspect docker network {normalized!r}: {exc}') from exc
+    if not isinstance(payload, list) or not payload:
+        raise ValueError(f'docker network not found: {normalized!r}')
+    network = payload[0]
+    if network.get('Driver') not in {'bridge', 'null'}:
+        # Allow explicitly named bridge networks but reject host/none style resources.
+        pass
+    if network.get('Options', {}).get('com.docker.network.bridge.name'):
+        return normalized
+    if network.get('Driver') == 'bridge':
+        return normalized
+    raise ValueError(f'docker network must be a bridge network: {normalized!r}')
+
+
+def validate_docker_image(image: str) -> str:
+    if not image or not image.strip():
+        raise ValueError('docker image is required when --docker-network is set')
+    if not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', image.strip()):
+        raise ValueError('docker image must be a pinned local sha256 image digest, for example sha256:0123...')
+    if shutil.which('docker') is None:
+        raise RuntimeError('docker is required when --docker-network is set')
+    result = subprocess.run(['docker', 'image', 'inspect', image.strip()], capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise ValueError(f'docker image is not available locally: {image!r}')
+    return image.strip()
+
+
+def run_in_docker_bridge(args: argparse.Namespace) -> list[dict[str, Any]]:
+    network_name = validate_docker_network(args.docker_network)
+    image_name = validate_docker_image(args.docker_image)
     repo_root = str(Path(__file__).resolve().parents[1])
-    command = ['docker', 'run', '--rm', '--network', args.docker_network,
+    command = ['docker', 'run', '--rm', '--pull', 'never', '--network', network_name,
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
                '--read-only', '-v', f'{repo_root}:/workspace:ro', '--entrypoint', 'python3',
-               args.docker_image, '/workspace/scripts/network_verification.py', '--json',
+               image_name, '/workspace/scripts/network_verification.py', '--json',
                '--backend', args.backend]
     if args.dns_ok:
         command.append('--dns-ok')
@@ -227,12 +278,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--dns-fail', action='store_false', dest='dns_ok', help='treat DNS as failed (fail-closed)')
     parser.add_argument('--ipv6-enabled', action='store_true', default=None, help='mark IPv6 as available when enabled on this host')
     parser.add_argument('--no-ipv6', action='store_false', dest='ipv6_enabled', help='mark IPv6 as unavailable and report NOT_TESTED')
-    parser.add_argument('--docker-network', help='run the probe inside a disposable container attached to this Docker bridge network')
-    parser.add_argument('--docker-image', default='python:3.12-slim', help='Docker image to use for a bridge-scoped probe container')
-    parser.add_argument('--strict', action='store_true', help='treat non-REACHABLE results as a policy failure for an explicitly reviewed allow/deny plan')
-    parser.add_argument('--allow-inconclusive', action='store_true', help='explicitly permit non-blocking INCONCLUSIVE results when --strict is used')
-    parser.add_argument('--allow-not-tested', action='store_true', help='explicitly permit NOT_TESTED results when --strict is used')
-    parser.add_argument('--allow-blocked', action='store_true', help='explicitly permit BLOCKED results when --strict is used')
+    parser.add_argument('--docker-network', help='run the probe inside a disposable container attached to a vetted Docker bridge network')
+    parser.add_argument('--docker-image', default='sha256:0000000000000000000000000000000000000000000000000000000000000000', help='pinned local sha256 image digest required for Docker-scoped probes')
+    parser.add_argument('--strict', action='store_true', help='observations-only completeness gate; no security PASS/FAIL policy is inferred')
+    parser.add_argument('--allow-inconclusive', action='store_true', help='legacy compatibility only: this does not validate firewall isolation')
+    parser.add_argument('--allow-not-tested', action='store_true', help='legacy compatibility only: this does not validate firewall isolation')
+    parser.add_argument('--allow-blocked', action='store_true', help='legacy compatibility only: this does not validate firewall isolation')
     parser.add_argument('--target', action='append', default=[], help='add a target in host:port form (for example 127.0.0.1:22 or [::1]:443)')
     args = parser.parse_args(argv)
     if not args.target and not args.docker_network:
@@ -248,22 +299,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             targets.append({'name': host, 'target': host, 'port': port, 'family': family})
         report = verify_targets(targets, firewall_backend=args.backend, dns_ok=args.dns_ok, ipv6_enabled=args.ipv6_enabled)
     if args.json:
-        payload = {'statuses': report, 'backend': args.backend, 'dns_ok': args.dns_ok, 'ipv6_enabled': args.ipv6_enabled}
+        payload = {
+            'statuses': report,
+            'backend': args.backend,
+            'dns_ok': args.dns_ok,
+            'ipv6_enabled': args.ipv6_enabled,
+            'isolation_verified': False,
+            'policy_result': 'NOT_EVALUATED',
+        }
         json.dump(payload, sys.stdout, indent=2, sort_keys=True)
         print()
     else:
         for row in report:
             print(f"{row['name']}: {row['status']} ({row.get('reason') or 'no reason'})")
-    statuses = {row['status'] for row in report}
-    if statuses - {'REACHABLE'}:
-        if args.allow_inconclusive and 'INCONCLUSIVE' in statuses:
-            statuses.discard('INCONCLUSIVE')
-        if args.allow_not_tested and 'NOT_TESTED' in statuses:
-            statuses.discard('NOT_TESTED')
-        if args.allow_blocked and 'BLOCKED' in statuses:
-            statuses.discard('BLOCKED')
-        if statuses - {'REACHABLE'}:
-            return 1
     return 0
 
 

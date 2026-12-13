@@ -25,9 +25,10 @@ Use the opt-in harness only on a disposable Linux host that is already being use
 ```bash
 # Example: run the probe from a disposable container attached to the same runner bridge.
 # Replace the target addresses with operator-controlled listeners on the host/LAN or sibling network.
+# The image must already exist locally as a pinned sha256 digest; do not auto-pull.
 sudo python3 scripts/network_verification.py --json \
   --docker-network er-ci \
-  --docker-image python:3.12-slim \
+  --docker-image sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
   --backend unknown \
   --ipv6-enabled \
   --target 10.0.0.5:22 \
@@ -47,30 +48,18 @@ Suggested disposable-host checks:
 
 No result is a blanket claim that the Docker bridge is isolated. The project deliberately refuses to auto-install or rewrite any host firewall rules.
 
-### Example operator policy (documentation only; not auto-installed)
+### Example operator policy checklist (documentation only; not auto-installed)
 
-The following nftables/iptables-style example is intentionally illustrative and must be reviewed on the actual host before any rule change. It is only a template for an operator to adapt to the real bridge name, gateway, Docker backend, and IPv6 policy. This repository does not run or install it.
+The following is not executable as-is. It is a host-specific plan an operator must adapt to the real Docker bridge interface, actual subnet, firewall backend, IPv4/IPv6 policy, and host INPUT/FORWARD rules before any production change. This repository does not run or install it.
 
-```bash
-# Example ONLY: review this against the actual host and bridge name.
-# nft list ruleset
-# iptables -S
-# ip6tables -S
+1. Identify the actual Linux bridge interface for the named Docker network (`docker network inspect <name>` and `ip link show`), not the network name itself.
+2. Record the actual IPv4/IPv6 subnets, host gateway, loopback, link-local and metadata ranges used on the disposable host.
+3. Review Docker's backend ordering and the host INPUT/FORWARD chains (`iptables -S`, `ip6tables -S`, `nft list ruleset`) before and after a firewall/service restart.
+4. Verify that bridge-to-host and bridge-to-LAN traffic is blocked or explicitly allowed based on the reviewed operator policy.
+5. Confirm sibling-runner reachability on the same bridge matches the intended allow/deny model.
+6. Treat all real host/LAN/sibling/IPv6 isolation checks as `NOT RUN` until they are executed on a disposable VM/host with known-live listeners under explicit operator control.
 
-# Drop forwarded traffic from the runner bridge to host/loopback/private LANs.
-# Allow only required GitHub HTTPS and DNS replies; treat every other path as blocked.
-# Replace er-ci and eth0 with the host's actual interface names and network ranges.
-# nft add table inet runner-filter
-# nft add chain inet runner-filter forward '{ type filter hook forward priority 0; policy accept; }'
-# nft add rule inet runner-filter forward iifname "er-ci" ip saddr 10.0.0.0/24 ip daddr 127.0.0.1 drop
-# nft add rule inet runner-filter forward iifname "er-ci" ip saddr 10.0.0.0/24 ip daddr 10.0.0.0/8 drop
-# nft add rule inet runner-filter forward iifname "er-ci" ip saddr 10.0.0.0/24 ip daddr 192.168.0.0/16 drop
-# nft add rule inet runner-filter forward iifname "er-ci" ip saddr 10.0.0.0/24 ip daddr 172.16.0.0/12 drop
-# nft add rule inet runner-filter forward iifname "er-ci" ip saddr 10.0.0.0/24 tcp dport 443 accept
-# nft add rule inet runner-filter forward iifname "er-ci" ip saddr 10.0.0.0/24 udp dport 53 accept
-```
-
-This template does not substitute for a disposable-host test. Confirm the exact bridge, Docker backend, chain ordering and installed firewall on the real host before enabling any production traffic.
+This checklist does not replace a disposable-host test. Confirm the exact bridge, Docker backend, chain ordering and installed firewall on the real host before enabling any production traffic.
 
 ## Process isolation
 

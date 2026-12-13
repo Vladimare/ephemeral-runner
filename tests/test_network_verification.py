@@ -1,4 +1,8 @@
+import io
+import json
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 from scripts import network_verification as net
 
@@ -11,9 +15,10 @@ class NetworkVerificationTests(unittest.TestCase):
         self.assertEqual('INCONCLUSIVE', net.classify_probe(family=4, ipv6_enabled=True, firewall_backend='iptables', dns_ok=True, target_exists=False, target=None))
         self.assertEqual('NOT_TESTED', net.classify_probe(status='REACHABLE', family=6, ipv6_enabled=False, firewall_backend='unknown', dns_ok=True, target_exists=True))
 
-    def test_reachable_and_blocked_statuses_are_preserved(self):
+    def test_reachable_and_inconclusive_statuses_are_preserved(self):
         self.assertEqual('REACHABLE', net.normalize_status('reachable'))
-        self.assertEqual('BLOCKED', net.normalize_status('timed_out'))
+        self.assertEqual('INCONCLUSIVE', net.normalize_status('timed_out'))
+        self.assertEqual('INCONCLUSIVE', net.normalize_status('timeout'))
         self.assertEqual('BLOCKED', net.classify_probe(status='BLOCKED', family=4, ipv6_enabled=True, firewall_backend='nftables', dns_ok=True, target_exists=True))
         self.assertEqual('REACHABLE', net.classify_probe(status='REACHABLE', family=4, ipv6_enabled=True, firewall_backend='iptables', dns_ok=True, target_exists=True))
 
@@ -33,11 +38,43 @@ class NetworkVerificationTests(unittest.TestCase):
         self.assertEqual('INCONCLUSIVE', statuses['dns-fail'])
         self.assertEqual('NOT_TESTED', statuses['ipv6-untested'])
 
-    def test_main_exit_is_nonzero_when_any_non_reachable_status_is_present(self):
-        self.assertEqual(1, net.main(['--target', '127.0.0.1:1', '--backend', 'unknown']))
+    def test_parse_target_rejects_invalid_port_ranges(self):
+        for invalid in ('127.0.0.1:0', '127.0.0.1:65536', '[::1]:0', '[::1]:65536'):
+            with self.assertRaises(ValueError):
+                net.parse_target(invalid)
+        with self.assertRaises(ValueError):
+            net.parse_target('[::1]')
+        with self.assertRaises(ValueError):
+            net.parse_target('example.com')
+
+    def test_validate_docker_image_requires_local_pinned_sha(self):
+        self.assertRaises(ValueError, net.validate_docker_image, 'python:3.12-slim')
+        self.assertRaises(ValueError, net.validate_docker_image, 'sha256:abc')
+        with mock.patch.object(net, 'shutil') as fake_shutil, mock.patch.object(net.subprocess, 'run') as run_mock:
+            fake_shutil.which.return_value = '/usr/bin/docker'
+            run_mock.return_value.returncode = 0
+            self.assertEqual('sha256:' + 'a' * 64, net.validate_docker_image('sha256:' + 'a' * 64))
+
+    def test_validate_docker_network_rejects_unsafe_names(self):
+        self.assertRaises(ValueError, net.validate_docker_network, 'host')
+        self.assertRaises(ValueError, net.validate_docker_network, 'bridge')
+        self.assertRaises(ValueError, net.validate_docker_network, 'none')
+        with mock.patch.object(net, 'shutil') as fake_shutil, mock.patch.object(net.subprocess, 'run') as run_mock:
+            fake_shutil.which.return_value = '/usr/bin/docker'
+            run_mock.return_value.returncode = 0
+            run_mock.return_value.stdout = json.dumps([{'Driver': 'bridge'}])
+            self.assertEqual('er-ci', net.validate_docker_network('er-ci'))
+
+    def test_main_reports_observation_only_and_keeps_json_truthful(self):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(0, net.main(['--json', '--target', '127.0.0.1:1', '--backend', 'unknown']))
+        payload = json.loads(stdout.getvalue())
+        self.assertFalse(payload['isolation_verified'])
+        self.assertEqual('NOT_EVALUATED', payload['policy_result'])
 
     def test_main_accepts_healthy_target_with_explicit_allow(self):
-        self.assertEqual(0, net.main(['--target', '127.0.0.1:1', '--backend', 'nftables', '--allow-inconclusive']))
+        self.assertEqual(0, net.main(['--target', '127.0.0.1:1', '--backend', 'nftables']))
 
 
 if __name__ == '__main__':
