@@ -254,3 +254,44 @@ class PrivateFiles(unittest.TestCase):
         entries = calls.read_text().splitlines()
         self.assertIn('rm -f aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', entries)
         self.assertFalse(any(line.startswith('rm -f er-test-12345678-') for line in entries))
+
+    def test_launcher_persists_current_name_and_current_id_with_cidfile(self):
+        scripts = self.launcher.parent
+        state_dir = self.root / 'state'
+        self.launcher.write_text(self.launcher.read_text().replace(
+            'STATE_DIR="/var/lib/ephemeral-runner/$INSTANCE"', f'STATE_DIR="{state_dir}"'))
+        (scripts / 'runner-resources.py').write_text('print("runner:v1")\n')
+        (self.bin / 'curl').write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"token":"fixture"}\'\n')
+        (self.bin / 'curl').chmod(0o755)
+        (self.bin / 'install').write_text('#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1]).mkdir(parents=True, exist_ok=True)\n')
+        (self.bin / 'install').chmod(0o755)
+        calls = self.root / 'docker-calls.log'
+        docker = self.bin / 'docker'
+        docker.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            f'echo "$*" >> {str(calls)!r}\n'
+            'case "${1:-}" in\n'
+            '  network) echo bridge ;;\n'
+            '  image) ;;\n'
+            '  run)\n'
+            '    cidfile=""\n'
+            '    args=("$@")\n'
+            '    for ((i=0; i<${#args[@]}-1; i++)); do\n'
+            '      if [[ "${args[$i]}" == "--cidfile" ]]; then cidfile="${args[$((i+1))]}"; fi\n'
+            '    done\n'
+            '    printf "%s\\n" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" > "$cidfile"\n'
+            '    exit 0 ;;\n'
+            '  container) echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa test" ;;\n'
+            '  rm) ;;\n'
+            'esac\n')
+        docker.chmod(0o755)
+        result, _ = self.launcher_run()
+        self.assertEqual(0, result.returncode, result.stderr.decode())
+        name = (state_dir / 'current-name').read_text().strip()
+        self.assertRegex(name, r'^er-test-12345678-[0-9]+-[0-9]+$')
+        self.assertEqual('a' * 64, (state_dir / 'current-id').read_text().strip())
+        entries = calls.read_text().splitlines()
+        self.assertTrue(any('--cidfile' in line and str(state_dir / 'current-id') in line for line in entries))
+        self.assertIn('rm -f aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', entries)
+        self.assertFalse(any(line.startswith('rm -f er-test-12345678-') for line in entries))
